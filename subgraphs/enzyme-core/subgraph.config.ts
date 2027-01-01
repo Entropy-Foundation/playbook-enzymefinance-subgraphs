@@ -15,10 +15,22 @@ import { base } from './contexts/base';
 import { ethereum } from './contexts/ethereum';
 import { ethereumDev } from './contexts/ethereum-dev';
 import { polygon } from './contexts/polygon';
+import { sepolia } from './contexts/sepolia';
+import { sepoliaDevnet } from './contexts/sepolia-devnet';
+import { sepoliaDevnetLatest } from './contexts/sepolia-devnet-latest';
 import { testnet } from './contexts/testnet';
 
 export interface Variables {
   block: number;
+  instructionInbox: string;
+  instructionInboxDeploymentBlock: number;
+  bridgeManager: string;
+  bridgeManagerDeploymentBlock: number;
+  // Hypernova bridge — emits MessagePosted carrying messageIdB (Eth→Supra) for
+  // swap and queue-state. Optional: only networks that set it get
+  // the data source.
+  hypernova?: string;
+  hypernovaDeploymentBlock?: number;
   wethTokenAddress: string;
   wrappedNativeTokenAddress: string;
   chainlinkAggregatorAddresses: {
@@ -72,6 +84,9 @@ export const contexts: Contexts<Variables> = {
   ethereum,
   'ethereum-dev': ethereumDev,
   polygon,
+  sepolia,
+  'sepolia-devnet': sepoliaDevnet,
+  'sepolia-devnet-latest': sepoliaDevnetLatest,
   testnet,
 };
 
@@ -161,6 +176,23 @@ export const configure: Configurator<Variables> = (variables) => {
       functions: (abis) => [abis.ERC20Bytes.getFunction('symbol'), abis.ERC20Bytes.getFunction('name')],
     },
     {
+      name: 'Governance',
+      abis: {
+        InstructionInbox: 'abis/InstructionInbox.json',
+        VaultGovernor: 'abis/VaultGovernor.json',
+        GovernanceLock: 'abis/GovernanceLock.json',
+      },
+      functions: (abis) => [
+        abis.InstructionInbox.getFunction('fundToGovernance'),
+        abis.InstructionInbox.getFunction('fundToLock'),
+        abis.InstructionInbox.getFunction('fundToWrapper'),
+        abis.VaultGovernor.getFunction('quorum'),
+        abis.VaultGovernor.getFunction('quorumNumerator'),
+        abis.VaultGovernor.getFunction('quorumDenominator'),
+        abis.GovernanceLock.getFunction('getPastTotalSupply'),
+      ],
+    },
+    {
       name: 'External',
       abis: {
         AliceOrderManager: 'abis/external/IAliceOrderManager.json',
@@ -222,13 +254,48 @@ export const configure: Configurator<Variables> = (variables) => {
     ...v2.sources(variables.releases.v2).map((item) => ({ ...item, version: 2, block: variables.block })),
     ...v3.sources(variables.releases.v3).map((item) => ({ ...item, version: 3, block: variables.block })),
     ...v4.sources(variables.releases.v4).map((item) => ({ ...item, version: 4, block: variables.block })),
+    {
+      name: 'InstructionInbox',
+      abi: 'abis/InstructionInbox.json',
+      block: variables.instructionInboxDeploymentBlock,
+      address: variables.instructionInbox,
+      events: (abi) => [
+        abi.getEvent('FundCreationInitiated'),
+        abi.getEvent('MessageReceived'),
+        abi.getEvent('RedemptionQueueProcessed'),
+        abi.getEvent('ExecutionReverted'),
+        abi.getEvent('QueueStateQueried'),
+      ],
+    },
+    {
+      name: 'BridgeManager',
+      abi: 'abis/BridgeManager.json',
+      block: variables.bridgeManagerDeploymentBlock,
+      address: variables.bridgeManager,
+      events: (abi) => [abi.getEvent('ExecutionRevertedNotified')],
+    },
   ];
+
+  // Hypernova bridge (swap / queue): emits MessagePosted carrying the
+  // Eth→Supra messageIdB. Only added when the active network configures it.
+  if (variables.hypernova) {
+    sources.push({
+      name: 'Hypernova',
+      abi: 'abis/Hypernova.json',
+      block: variables.hypernovaDeploymentBlock ?? variables.block,
+      address: variables.hypernova,
+      events: (abi) => [abi.getEvent('MessagePosted')],
+    });
+  }
 
   const templates: DataSourceTemplateUserDeclaration[] = [
     ...persistent.templates,
     ...v2.templates.map((item) => ({ ...item, version: 2 })),
     ...v3.templates.map((item) => ({ ...item, version: 3 })),
     ...v4.templates.map((item) => ({ ...item, version: 4 })),
+    // One per vault, started from FundCreationInitiated: the inbox deploys the
+    // vault's governor in the same transaction and emits no event naming it.
+    { name: 'VaultGovernor' },
   ];
 
   return {

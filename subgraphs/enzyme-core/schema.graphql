@@ -150,6 +150,12 @@ type Vault @entity(immutable: false) {
   comptroller: Comptroller!
   release: Release!
   inception: Int!
+  strategyId: BigInt
+  fundCreator: Bytes
+  # Creation tx hash + block — set in handleNewFundCreated so consumers (e.g. the
+  # backend vault-backfill cron) can recover txHash/blockNumber without an RPC call.
+  creationTransaction: Bytes
+  creationBlock: BigInt
 
   creator: Account!
   owner: Account!
@@ -163,6 +169,10 @@ type Vault @entity(immutable: false) {
   depositCount: Int!
   lastAssetUpdate: Int!
 
+  depositorCount: BigInt!
+  userDepositorCount: BigInt!
+  totalDeposited: BigDecimal!
+
   protocolFee: ProtocolFee
   protocolFeeSharesPaid: [ProtocolFeePaid!]! @derivedFrom(field: "vault")
   protocolFeeBurned: [ProtocolFeeBurned!]! @derivedFrom(field: "vault")
@@ -175,8 +185,28 @@ type Vault @entity(immutable: false) {
   migrations: [Migration!]! @derivedFrom(field: "vault")
   reconfigurations: [Reconfiguration!]! @derivedFrom(field: "vault")
   sharesChanges: [SharesChange!]! @derivedFrom(field: "vault")
+  depositors: [VaultDepositor!]! @derivedFrom(field: "vault")
+  userDepositors: [UserVaultDepositor!]! @derivedFrom(field: "vault")
 
   vaultActivity: [VaultActivity!]! @derivedFrom(field: "vault")
+}
+
+type Depositor @entity(immutable: false) {
+  id: ID!
+  firstDepositAt: Int!
+  lastDepositAt: Int!
+  totalDepositedAcrossVaults: BigDecimal!
+  vaults: [VaultDepositor!]! @derivedFrom(field: "depositor")
+}
+
+type VaultDepositor @entity(immutable: false) {
+  id: ID!
+  vault: Vault!
+  depositor: Depositor!
+  firstDepositAt: Int!
+  lastDepositAt: Int!
+  totalDeposited: BigDecimal!
+  depositCount: Int!
 }
 
 type Comptroller @entity(immutable: false) {
@@ -2374,6 +2404,8 @@ type GatedRedemptionQueueSharesWrapperRedemptionRequest @entity(immutable: false
   wrapper: GatedRedemptionQueueSharesWrapper!
   account: Account!
   shares: BigDecimal!
+  "The pending request in raw share units (18 decimals), kept from the wrapper's own events. Its value when the request is removed is the queue state just before that event. Null only on a request first seen through a removal."
+  sharesRaw: BigInt
   updatedAt: Int!
 }
 
@@ -2414,6 +2446,97 @@ type GatedRedemptionQueueSharesWrapperDepositorBalance @entity(immutable: false)
 enum GatedRedemptionQueueSharesWrapperDepositMode {
   DIRECT
   REQUEST
+}
+
+#################################################
+# User Vault Position (Portfolio vTokens tab)
+#################################################
+# Discovery index: one record per (user, wrapper) pair that has ever interacted
+# with the wrapper (via Deposited, Redemption*, or Transfer events). The Portfolio
+# page uses `userVaultPositions(where: { user })` to find which vaults to render
+# cards for; per-bucket share balances (available / queued / locked) are read
+# fresh on-chain at display time, not stored here.
+
+type UserVaultPosition @entity(immutable: false) {
+  id: ID! # `${user}-${wrapper}`
+  user: Bytes!
+  wrapper: Bytes!
+  vault: Vault!
+  firstSeenBlock: BigInt!
+  lastUpdatedBlock: BigInt!
+  activity: [UserVaultActivity!]! @derivedFrom(field: "position")
+}
+
+# One record per (vault, user) that has deposited through the wrapper
+# (wrapper.Deposited, which a direct deposit and a queued one both emit). It
+# backs `Vault.userDepositorCount` and `Vault.userDepositors`: an address that
+# only RECEIVED shares by transfer — a governance lock contract, a gift — has a
+# UserVaultPosition but is no depositor. Never removed, so a user who redeems
+# everything is still counted.
+
+type UserVaultDepositor @entity(immutable: false) {
+  id: ID! # `${vault}-${user}`
+  vault: Vault!
+  user: Bytes!
+  firstDepositBlock: BigInt!
+  lastUpdatedBlock: BigInt! # block of the user's latest deposit
+}
+
+# Append-only activity log used by the Portfolio Activity tab. One row per
+# semantic event the user took on a wrapper. Transfers and approvals are NOT
+# recorded here; only the four ActivityType values below.
+
+type UserVaultActivity @entity(immutable: true) {
+  id: ID! # `${txHash}-${logIndex}-${user}`
+  position: UserVaultPosition!
+  user: Bytes!
+  wrapper: Bytes!
+  type: UserVaultActivityType!
+  txHash: Bytes!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+
+  # Polymorphic amount fields; population depends on `type` (see UserVaultActivityType docs).
+  shareAmount: BigInt
+  denomAssetAmount: BigInt
+  denomAsset: Bytes
+}
+
+enum UserVaultActivityType {
+  DEPOSIT # wrapper.Deposited
+  REDEMPTION_QUEUED # wrapper.RedemptionRequestAdded
+  REDEMPTION_CANCELLED # wrapper.RedemptionRequestRemoved (not paired with Redeemed in same tx)
+  REDEMPTION_EXECUTED # wrapper.Redeemed
+}
+
+# Activities per user and type — the Portfolio Activity tab's total. Moved by
+# `appendUserVaultActivity` and `removeUserVaultActivity`, so it always equals
+# the list's count.
+type UserVaultActivityCount @entity(immutable: false) {
+  id: ID! # `${user}-${type}`
+  user: Bytes!
+  type: UserVaultActivityType!
+  count: BigInt!
+}
+
+# Transient marker used by the wrapper mapping to disambiguate
+# RedemptionRequestRemoved between a real cancellation and the queue cleanup
+# that fires alongside Redeemed in redeemFromQueue. Set in handleRedeemed,
+# checked in handleRedemptionRequestRemoved. Not intended for client queries.
+
+type RedemptionExecutedInTxMarker @entity(immutable: true) {
+  id: ID! # `${txHash}-${user}-${wrapper}`
+}
+
+# Companion marker for the reverse event ordering: when RedemptionRequestRemoved
+# is processed BEFORE Redeemed in the same tx, the REDEMPTION_CANCELLED activity
+# row has already been written. This records that row's id (keyed by
+# `${txHash}-${user}-${wrapper}`) so handleRedeemed can find and delete it,
+# leaving only the canonical REDEMPTION_EXECUTED row. Not for client queries.
+
+type PendingRedemptionCancelled @entity(immutable: true) {
+  id: ID! # `${txHash}-${user}-${wrapper}`
+  activityId: String! # id of the UserVaultActivity REDEMPTION_CANCELLED row to delete
 }
 
 #################################################
@@ -2486,4 +2609,192 @@ type SingleAssetDepositQueueRequest @entity(immutable: false) {
   cancelableAt: Int!
   canceled: Boolean!
   canceledAt: Int
+}
+
+#################################################
+# Vault Transaction History (Txs tab)
+#################################################
+
+enum VaultTxType {
+  Deposit
+  Withdraw
+  Swap
+  ExecutionReverted
+}
+
+type VaultTransaction @entity(immutable: true) {
+  id: ID!
+  vault: Vault!
+  type: VaultTxType!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+  txHash: Bytes!
+
+  user: Bytes
+
+  depositAsset: Bytes
+  depositAmount: BigInt
+  sharesMinted: BigInt
+
+  redemptionAsset: Bytes
+  redemptionAmount: BigInt
+  sharesBurned: BigInt
+
+  adapter: Bytes
+  selector: Bytes
+  fromAsset: Bytes
+  fromAmount: BigInt
+  toAsset: Bytes
+  toAmount: BigInt
+
+  sender: Bytes
+  chainId: BigInt
+}
+
+# Transactions per vault and type — the Txs tab's total, summed over the
+# selected types in one read. Kept by `newVaultTransaction`, the one place a
+# VaultTransaction is created, so it always equals the list's count.
+type VaultTxCount @entity(immutable: false) {
+  id: ID! # `${vault}-${type}`
+  vault: Vault!
+  type: VaultTxType!
+  count: BigInt!
+}
+
+# Cross-chain strategy-execution operation legs (Ethereum side).
+# These mirror raw on-chain events 1:1 so the backend subgraph-poller can pull
+# them and assemble the operation cards, pairing to the Supra side by messageId.
+
+# InstructionInbox.MessageReceived — the inbound cross-chain message landing on
+# Ethereum. `messageId` pairs back to the Supra MessagePostedEvent (messageIdA).
+type CrossChainMessageReceived @entity(immutable: true) {
+  id: ID! # txHash-logIndex
+  messageId: BigInt!
+  srcChainId: BigInt!
+  caller: Bytes!
+  toChainId: BigInt!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+  txHash: Bytes!
+}
+
+# InstructionInbox.RedemptionQueueProcessed — the redemption batch processed on
+# Ethereum (same tx as the MessageReceived). Joined to the message by txHash.
+type RedemptionQueueProcessedEvent @entity(immutable: true) {
+  id: ID! # txHash-logIndex
+  vault: Bytes!
+  wrapper: Bytes!
+  startIndex: BigInt!
+  endIndex: BigInt!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+  txHash: Bytes!
+}
+
+# InstructionInbox.ExecutionReverted — a settle that reverted on Ethereum (swap
+# revert path). `reason` is raw revert return-data; the backend decodes it.
+type ExecutionRevertedEvent @entity(immutable: true) {
+  id: ID! # txHash-logIndex
+  vault: Bytes!
+  srcSender: Bytes!
+  messageType: BigInt!
+  actionId: BigInt!
+  reason: Bytes!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+  txHash: Bytes!
+}
+
+# InstructionInbox.QueueStateQueried — queue state read on Ethereum (queue,
+# step 2). Joined to the message by txHash.
+type QueueStateQueriedEvent @entity(immutable: true) {
+  id: ID! # txHash-logIndex
+  vault: Bytes!
+  queueLength: BigInt!
+  totalDenominationAssetNeeded: BigInt!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+  txHash: Bytes!
+}
+
+# Vault governance — one OpenZeppelin Governor per vault, counting For / Against /
+# Abstain, with For + Abstain toward quorum. The governor, its lock (the voting
+# token) and the wrapper holders lock are read from InstructionInbox when the
+# vault is created; the same transaction deploys them.
+type VaultGovernance @entity(immutable: false) {
+  id: ID! # governor address
+  vault: Vault!
+  # Null when the inbox read failed — never a zero address standing in for one.
+  lock: Bytes
+  wrapper: Bytes
+  # The wrapper's own symbol and decimals — every vote amount is in its units.
+  # Null when the read failed.
+  wrapperSymbol: String
+  wrapperDecimals: Int
+  proposals: [GovernanceProposal!]! @derivedFrom(field: "governance")
+}
+
+type GovernanceProposal @entity(immutable: false) {
+  id: ID! # `${governor}-${proposalId}`
+  governance: VaultGovernance!
+  vault: Vault!
+  proposalId: BigInt!
+  proposer: Bytes!
+  targets: [Bytes!]!
+  values: [BigInt!]!
+  calldatas: [Bytes!]!
+  description: String!
+  # Governor clock is the block number: voting opens after `voteStart` (the
+  # snapshot block) and still accepts votes in `voteEnd`.
+  voteStart: BigInt!
+  voteEnd: BigInt!
+  # Running totals of VoteCast / VoteCastWithParams weights, in wrapper units.
+  forVotes: BigInt!
+  againstVotes: BigInt!
+  abstainVotes: BigInt!
+  # An account votes once, so this is the number of votes cast.
+  votersCount: Int!
+  # Fixed once the snapshot block has passed, so they are read once, by the first
+  # event after it. Null until then — a proposal nobody voted on keeps them null.
+  quorum: BigInt
+  quorumNumerator: BigInt
+  quorumDenominator: BigInt
+  lockedSupplyAtSnapshot: BigInt
+  canceled: Boolean!
+  canceledAt: BigInt
+  queued: Boolean!
+  queuedAt: BigInt
+  eta: BigInt # timestamp the timelock allows execution from
+  executed: Boolean!
+  executedAt: BigInt
+  createdAt: BigInt!
+  createdAtBlock: BigInt!
+  creationTransaction: Bytes!
+  votes: [GovernanceVote!]! @derivedFrom(field: "proposal")
+}
+
+type GovernanceVote @entity(immutable: true) {
+  id: ID! # `${governor}-${proposalId}-${voter}`
+  proposal: GovernanceProposal!
+  voter: Bytes!
+  support: Int! # 0 Against, 1 For, 2 Abstain
+  weight: BigInt!
+  reason: String!
+  params: Bytes # VoteCastWithParams only
+  timestamp: BigInt!
+  blockNumber: BigInt!
+  transaction: Bytes!
+}
+
+# Hypernova.MessagePosted — outbound Eth→Supra message carrying messageIdB. The
+# backend joins it by txHash to the settle/handle tx, then writes messageIdB
+# onto the operation so the Supra reply leg can pair to it.
+type HypernovaMessagePosted @entity(immutable: true) {
+  id: ID! # txHash-logIndex
+  caller: Bytes!
+  messageId: BigInt!
+  toChainId: BigInt!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+  txHash: Bytes!
 }

@@ -1,6 +1,9 @@
 import { arrayDiff, arrayUnique, toBigDecimal, UINT256_MAX_BD, uniqueEventId } from '@enzymefinance/subgraph-utils';
+import { BigInt } from '@graphprotocol/graph-ts';
 import { ensureAccount } from '../entities/Account';
 import { ensureAsset, isAsset } from '../entities/Asset';
+import { ensureUniqueDepositor, ensureVaultDepositor } from '../entities/Depositor';
+import { useVault } from '../entities/Vault';
 import {
   ensureGatedRedemptionQueueSharesWrapper,
   ensureGatedRedemptionQueueSharesWrapperDepositApproval,
@@ -48,7 +51,22 @@ import {
   GatedRedemptionQueueSharesWrapperTransferOut,
   GatedRedemptionQueueSharesWrapperTransferOutForced,
 } from '../generated/schema';
+import {
+  UserVaultActivityType,
+  appendUserVaultActivity,
+  ensureUserVaultPosition,
+  markRedemptionExecutedInTx,
+  wasRedemptionExecutedInTx,
+  markRedemptionCancelledPending,
+  consumeRedemptionCancelledPending,
+  removeUserVaultActivity,
+} from '../entities/UserVaultPosition';
+import { trackUserVaultDepositor } from '../entities/UserVaultDepositor';
 import { createAssetAmount } from '../entities/AssetAmount';
+import {
+  createVaultDepositTransaction,
+  createVaultWithdrawTransaction,
+} from '../entities/VaultTransaction';
 
 // Configuration
 
@@ -164,6 +182,7 @@ export function handleDeposited(event: Deposited): void {
   let account = ensureAccount(event.params.user, event);
   let asset = ensureAsset(event.params.depositToken);
   let sharesReceived = toBigDecimal(event.params.sharesReceived);
+  let depositAmount = toBigDecimal(event.params.depositTokenAmount, asset.decimals);
 
   let deposit = new GatedRedemptionQueueSharesWrapperDeposit(uniqueEventId(event));
   deposit.timestamp = event.block.timestamp.toI32();
@@ -172,7 +191,7 @@ export function handleDeposited(event: Deposited): void {
   deposit.account = account.id;
   deposit.depositAssetAmount = createAssetAmount(
     asset,
-    toBigDecimal(event.params.depositTokenAmount, asset.decimals),
+    depositAmount,
     asset,
     'gated-redemption-queue-shares-wrapper-deposit',
     event,
@@ -180,6 +199,47 @@ export function handleDeposited(event: Deposited): void {
   deposit.shares = sharesReceived;
   deposit.depositorBalance = gatedRedemptionQueueSharesWrapperDepositorBalanceId(wrapper, account);
   deposit.save();
+
+  // Per-vault unique depositor aggregates for the discovery card.
+  let vault = useVault(wrapper.vault);
+  let depositor = ensureUniqueDepositor(event.params.user, event);
+  let vaultDepositorWithFlag = ensureVaultDepositor(vault, depositor, event);
+  let vaultDepositor = vaultDepositorWithFlag.entity;
+
+  vaultDepositor.lastDepositAt = event.block.timestamp.toI32();
+  vaultDepositor.totalDeposited = vaultDepositor.totalDeposited.plus(depositAmount);
+  vaultDepositor.depositCount = vaultDepositor.depositCount + 1;
+  vaultDepositor.save();
+
+  depositor.lastDepositAt = event.block.timestamp.toI32();
+  depositor.totalDepositedAcrossVaults = depositor.totalDepositedAcrossVaults.plus(depositAmount);
+  depositor.save();
+
+  if (vaultDepositorWithFlag.isFirstDeposit) {
+    vault.depositorCount = vault.depositorCount.plus(BigInt.fromI32(1));
+  }
+  trackUserVaultDepositor(event.params.user, vault, event);
+  vault.totalDeposited = vault.totalDeposited.plus(depositAmount);
+  vault.save();
+
+  createVaultDepositTransaction(
+    wrapper.vault,
+    event.params.user,
+    event.params.depositToken,
+    event.params.depositTokenAmount,
+    event.params.sharesReceived,
+    event,
+  );
+
+  appendUserVaultActivity(
+    event.params.user,
+    event.address,
+    UserVaultActivityType.DEPOSIT,
+    event,
+    event.params.sharesReceived,
+    event.params.depositTokenAmount,
+    event.params.depositToken,
+  );
 
   // remove approval if needed
   if (wrapper.useDepositApprovals == true) {
@@ -257,6 +317,17 @@ export function handleTransfer(event: Transfer): void {
     recipientBalance.shares = recipientBalance.shares.plus(sharesAmount);
     recipientBalance.save();
   }
+
+  // Discovery: a Transfer surfaces the (user, wrapper) pair on the Portfolio page,
+  // but does NOT produce a UserVaultActivity row — wrapper-share transfers are
+  // intentionally excluded from the Activity Tab. Skip mint/burn legs (zero address)
+  // since those are already covered by Deposited / Redeemed.
+  if (event.params.from.notEqual(ZERO_ADDRESS)) {
+    ensureUserVaultPosition(event.params.from, event.address, event);
+  }
+  if (event.params.to.notEqual(ZERO_ADDRESS)) {
+    ensureUserVaultPosition(event.params.to, event.address, event);
+  }
 }
 
 export function handleTransferForced(event: TransferForced): void {
@@ -309,8 +380,21 @@ export function handleRedemptionRequestAdded(event: RedemptionRequestAdded): voi
 
   let request = ensureGatedRedemptionQueueSharesWrapperRedemptionRequest(wrapper, account);
   request.shares = request.shares.plus(toBigDecimal(event.params.sharesAmount));
+  let pendingRaw = request.sharesRaw;
+  request.sharesRaw =
+    pendingRaw === null ? event.params.sharesAmount : (pendingRaw as BigInt).plus(event.params.sharesAmount);
   request.timestamp = event.block.timestamp.toI32();
   request.save();
+
+  appendUserVaultActivity(
+    event.params.user,
+    event.address,
+    UserVaultActivityType.REDEMPTION_QUEUED,
+    event,
+    event.params.sharesAmount,
+    null,
+    null,
+  );
 
   // remove approval if needed
   if (wrapper.useRedemptionApprovals == true) {
@@ -326,7 +410,33 @@ export function handleRedemptionRequestRemoved(event: RedemptionRequestRemoved):
   let account = ensureAccount(event.params.user, event);
 
   let request = ensureGatedRedemptionQueueSharesWrapperRedemptionRequest(wrapper, account);
+  // The shares the user had queued — the queue state just before this event,
+  // since the request is gone once it has run.
+  let cancelledShares = request.sharesRaw;
   store.remove('GatedRedemptionQueueSharesWrapperRedemptionRequest', request.id);
+
+  // RedemptionRequestRemoved fires in two cases:
+  //   1. cancelRequestRedeem() → a real cancellation
+  //   2. redeemFromQueue() → queue cleanup that follows a Redeemed event
+  // Disambiguation must be order-independent (the two events can be emitted in
+  // either log order within the tx):
+  //   - Redeemed already processed → its marker is set, skip writing the row.
+  //   - Redeemed not yet processed → write the row, but remember its id so the
+  //     later Redeemed handler can delete it (markRedemptionCancelledPending).
+  if (wasRedemptionExecutedInTx(event, event.params.user, event.address)) {
+    return;
+  }
+
+  let activity = appendUserVaultActivity(
+    event.params.user,
+    event.address,
+    UserVaultActivityType.REDEMPTION_CANCELLED,
+    event,
+    cancelledShares,
+    null,
+    null,
+  );
+  markRedemptionCancelledPending(event, event.params.user, event.address, activity.id);
 }
 
 export function handleRedeemed(event: Redeemed): void {
@@ -344,6 +454,36 @@ export function handleRedeemed(event: Redeemed): void {
   redemption.depositorBalance = gatedRedemptionQueueSharesWrapperDepositorBalanceId(wrapper, account);
   redemption.save();
 
+  createVaultWithdrawTransaction(
+    wrapper.vault,
+    event.params.user,
+    event.params.redemptionAsset,
+    event.params.redemptionAssetAmount,
+    event.params.sharesAmount,
+    event,
+  );
+
+  // Mark this tx as having had an execution so the paired RedemptionRequestRemoved
+  // handler can skip emitting a REDEMPTION_CANCELLED activity row (Redeemed-first
+  // ordering). For the reverse ordering, RedemptionRequestRemoved has already
+  // written that row — delete it here so only REDEMPTION_EXECUTED survives.
+  markRedemptionExecutedInTx(event, event.params.user, event.address);
+
+  let pendingCancelledId = consumeRedemptionCancelledPending(event, event.params.user, event.address);
+  if (pendingCancelledId !== null) {
+    removeUserVaultActivity(pendingCancelledId as string);
+  }
+
+  appendUserVaultActivity(
+    event.params.user,
+    event.address,
+    UserVaultActivityType.REDEMPTION_EXECUTED,
+    event,
+    event.params.sharesAmount,
+    event.params.redemptionAssetAmount,
+    event.params.redemptionAsset,
+  );
+
   // update request
   let requestId = gatedRedemptionQueueSharesWrapperRedemptionRequestId(wrapper, account);
   let request = GatedRedemptionQueueSharesWrapperRedemptionRequest.load(requestId);
@@ -355,7 +495,12 @@ export function handleRedeemed(event: Redeemed): void {
   if (request.shares.minus(sharesAmount).equals(ZERO_BD)) {
     store.remove('GatedRedemptionQueueSharesWrapperRedemptionRequest', request.id);
   } else {
-    request.shares.minus(sharesAmount);
+    // A partial redemption leaves the rest queued.
+    request.shares = request.shares.minus(sharesAmount);
+    let pendingRaw = request.sharesRaw;
+    if (pendingRaw !== null) {
+      request.sharesRaw = (pendingRaw as BigInt).minus(event.params.sharesAmount);
+    }
     request.save();
   }
 }
